@@ -1,4 +1,5 @@
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -21,12 +22,20 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
 
     payload: dict[str, Any] = raw_payload
     proxy: LLMProxyService = request.app.state.proxy_service
+    request_id = str(uuid4())
 
-    if payload.get("stream") is True:
+    sanitized_payload, redacted_counts = await proxy.redact_payload(request_id, payload)
+    headers = {
+        "X-AegisGate-Request-Id": request_id,
+        "X-AegisGate-PII-Redacted": str(sum(redacted_counts.values())),
+    }
+
+    if sanitized_payload.get("stream") is True:
         return StreamingResponse(
-            proxy.forward_stream(payload),
+            proxy.forward_stream(sanitized_payload, request_id=request_id),
             media_type="text/event-stream",
+            headers=headers,
         )
 
-    status_code, data = await proxy.forward_json(payload)
-    return JSONResponse(status_code=status_code, content=data)
+    status_code, data = await proxy.forward_json(sanitized_payload, request_id=request_id)
+    return JSONResponse(status_code=status_code, content=data, headers=headers)

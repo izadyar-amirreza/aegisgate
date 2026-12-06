@@ -1,7 +1,12 @@
 from functools import lru_cache
 
-from pydantic import AnyHttpUrl, SecretStr
+from cryptography.fernet import Fernet
+from pydantic import AnyHttpUrl, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _generate_dev_fernet_key() -> SecretStr:
+    return SecretStr(Fernet.generate_key().decode("ascii"))
 
 
 class Settings(BaseSettings):
@@ -10,6 +15,10 @@ class Settings(BaseSettings):
     upstream_base_url: AnyHttpUrl = AnyHttpUrl("https://openrouter.ai/api/v1")
     upstream_api_key: SecretStr = SecretStr("test-key-replace-in-env")
     request_timeout_seconds: float = 60.0
+    redis_url: str = "redis://localhost:6379/0"
+    pii_redaction_enabled: bool = True
+    pii_vault_ttl_seconds: int = 300
+    pii_encryption_key: SecretStr = Field(default_factory=_generate_dev_fernet_key)
 
     model_config = SettingsConfigDict(
         env_file=".env",

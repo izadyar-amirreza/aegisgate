@@ -8,9 +8,11 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=51.0.1",
     "fastapi>=0.165.1",
     "httpx>=0.29.0",
     "pydantic-settings>=2.16.4",
+    "redis>=8.2.0",
     "uvicorn[standard]>=0.55.0",
 ]
 
