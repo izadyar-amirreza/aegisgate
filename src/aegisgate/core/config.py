@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     pii_redaction_enabled: bool = True
     pii_vault_ttl_seconds: int = 300
     pii_encryption_key: SecretStr = Field(default_factory=_generate_dev_fernet_key)
+    rate_limit_enabled: bool = True
+    rate_limit_requests: int = 60
+    rate_limit_window_seconds: int = 60
+    circuit_breaker_failure_threshold: int = 5
+    circuit_breaker_recovery_seconds: float = 30.0
 
     model_config = SettingsConfigDict(
         env_file=".env",

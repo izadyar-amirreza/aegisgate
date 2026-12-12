@@ -8,10 +8,16 @@ from redis.asyncio import Redis
 
 from aegisgate.api.routes import router
 from aegisgate.core.config import get_settings
+from aegisgate.services.circuit_breaker import CircuitBreaker
 from aegisgate.services.pii_detector import PIIDetector
 from aegisgate.services.pii_shield import PIIShield
 from aegisgate.services.pii_vault import InMemoryPIIVault, PIIVault, RedisPIIVault
 from aegisgate.services.proxy import LLMProxyService
+from aegisgate.services.rate_limiter import (
+    InMemoryRateLimiter,
+    RateLimiter,
+    RedisLuaRateLimiter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +52,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         else None
     )
 
+    rate_limiter: RateLimiter | None = None
+    if settings.rate_limit_enabled:
+        rate_limiter = (
+            RedisLuaRateLimiter(
+                redis_client=redis_client,
+                limit=settings.rate_limit_requests,
+                window_seconds=settings.rate_limit_window_seconds,
+            )
+            if redis_connected
+            else InMemoryRateLimiter(
+                limit=settings.rate_limit_requests,
+                window_seconds=settings.rate_limit_window_seconds,
+            )
+        )
+
+    circuit_breaker = CircuitBreaker(
+        failure_threshold=settings.circuit_breaker_failure_threshold,
+        recovery_timeout_seconds=settings.circuit_breaker_recovery_seconds,
+    )
+
     try:
         async with httpx.AsyncClient(
             base_url=str(settings.upstream_base_url).rstrip("/"),
@@ -57,6 +83,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 upstream_api_key=settings.upstream_api_key.get_secret_value(),
                 shield=shield,
             )
+            app.state.rate_limiter = rate_limiter
+            app.state.circuit_breaker = circuit_breaker
             yield
     finally:
         if redis_connected:
