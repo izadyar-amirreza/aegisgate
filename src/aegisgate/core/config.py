@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = 60
     circuit_breaker_failure_threshold: int = 5
     circuit_breaker_recovery_seconds: float = 30.0
+    database_url: str = "postgresql://aegis:aegis_dev_password@localhost:5432/aegisgate"
+    audit_ledger_enabled: bool = True
 
     model_config = SettingsConfigDict(
         env_file=".env",

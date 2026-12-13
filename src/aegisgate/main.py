@@ -1,13 +1,20 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
 from fastapi import FastAPI
+from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import Redis
 
 from aegisgate.api.routes import router
 from aegisgate.core.config import get_settings
+from aegisgate.services.audit_ledger import (
+    AuditLedger,
+    InMemoryAuditLedger,
+    PostgresAuditLedger,
+)
 from aegisgate.services.circuit_breaker import CircuitBreaker
 from aegisgate.services.pii_detector import PIIDetector
 from aegisgate.services.pii_shield import PIIShield
@@ -72,6 +79,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         recovery_timeout_seconds=settings.circuit_breaker_recovery_seconds,
     )
 
+    pg_pool: AsyncConnectionPool[Any] | None = None
+    audit_ledger: AuditLedger | None = None
+    if settings.audit_ledger_enabled:
+        candidate_pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
+            conninfo=settings.database_url,
+            open=False,
+            kwargs={"connect_timeout": 1},
+        )
+        try:
+            await candidate_pool.open(wait=True, timeout=1.5)
+            pg_ledger = PostgresAuditLedger(candidate_pool)
+            await pg_ledger.initialize()
+            pg_pool = candidate_pool
+            audit_ledger = pg_ledger
+        except Exception:
+            logger.warning("PostgreSQL unavailable; falling back to InMemoryAuditLedger")
+            await candidate_pool.close()
+            audit_ledger = InMemoryAuditLedger()
+
     try:
         async with httpx.AsyncClient(
             base_url=str(settings.upstream_base_url).rstrip("/"),
@@ -85,10 +111,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             app.state.rate_limiter = rate_limiter
             app.state.circuit_breaker = circuit_breaker
+            app.state.audit_ledger = audit_ledger
             yield
     finally:
         if redis_connected:
             await redis_client.aclose()
+        if pg_pool is not None:
+            await pg_pool.close()
 
 
 def create_app() -> FastAPI:

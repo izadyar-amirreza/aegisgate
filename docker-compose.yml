@@ -7,6 +7,7 @@ services:
       - .env
     environment:
       REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql://aegis:aegis_dev_password@postgres:5432/aegisgate
     depends_on:
       postgres:
         condition: service_healthy
