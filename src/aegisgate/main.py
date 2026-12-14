@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 
 from aegisgate.api.routes import router
 from aegisgate.core.config import get_settings
+from aegisgate.core.observability import GatewayMetrics, configure_logging
 from aegisgate.services.audit_ledger import (
     AuditLedger,
     InMemoryAuditLedger,
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
+    configure_logging()
     limits = httpx.Limits(max_keepalive_connections=50, max_connections=200)
     timeout = httpx.Timeout(settings.request_timeout_seconds)
 
@@ -112,6 +114,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.rate_limiter = rate_limiter
             app.state.circuit_breaker = circuit_breaker
             app.state.audit_ledger = audit_ledger
+            app.state.metrics = GatewayMetrics()
             yield
     finally:
         if redis_connected:

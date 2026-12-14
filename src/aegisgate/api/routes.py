@@ -1,21 +1,50 @@
+import logging
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from aegisgate.core.observability import GatewayMetrics
 from aegisgate.services.audit_ledger import AuditLedger
 from aegisgate.services.circuit_breaker import CircuitBreaker
 from aegisgate.services.proxy import LLMProxyService
 from aegisgate.services.rate_limiter import RateLimiter
 
 router = APIRouter()
+access_logger = logging.getLogger("aegisgate.access")
 
 
 def _safe_int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _log_gateway_event(
+    *,
+    request_id: str,
+    tenant_id: str,
+    model: str,
+    status_code: int,
+    duration_seconds: float,
+    pii_redacted: int,
+    stream: bool,
+    cost_usd: str | None = None,
+) -> None:
+    fields: dict[str, Any] = {
+        "request_id": request_id,
+        "tenant_id": tenant_id,
+        "model": model,
+        "status_code": status_code,
+        "latency_ms": round(duration_seconds * 1000, 2),
+        "pii_redacted": pii_redacted,
+        "stream": stream,
+    }
+    if cost_usd is not None:
+        fields["cost_usd"] = cost_usd
+    access_logger.info("chat_completion_processed", extra={"fields": fields})
 
 
 async def _stream_with_hooks(
@@ -23,6 +52,8 @@ async def _stream_with_hooks(
     *,
     circuit_breaker: CircuitBreaker | None,
     audit_ledger: AuditLedger | None,
+    metrics: GatewayMetrics | None,
+    started_at: float,
     request_id: str,
     tenant_id: str,
     model: str,
@@ -41,6 +72,15 @@ async def _stream_with_hooks(
         if circuit_breaker is not None:
             circuit_breaker.record_success()
     finally:
+        duration = time.perf_counter() - started_at
+        if metrics is not None:
+            metrics.record_request(
+                tenant_id=tenant_id,
+                model=model,
+                status_code=status_code,
+                duration_seconds=duration,
+                stream=True,
+            )
         if audit_ledger is not None:
             await audit_ledger.record(
                 request_id=request_id,
@@ -51,11 +91,29 @@ async def _stream_with_hooks(
                 completion_tokens=0,
                 pii_redacted_count=pii_redacted_count,
             )
+        _log_gateway_event(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            model=model,
+            status_code=status_code,
+            duration_seconds=duration,
+            pii_redacted=pii_redacted_count,
+            stream=True,
+        )
 
 
 @router.get("/health")
 async def health_check() -> dict[str, str]:
     return {"status": "ok", "service": "aegisgate"}
+
+
+@router.get("/metrics")
+async def prometheus_metrics(request: Request) -> Response:
+    metrics: GatewayMetrics | None = getattr(request.app.state, "metrics", None)
+    if metrics is None:
+        raise HTTPException(status_code=503, detail="Metrics are disabled")
+    payload, content_type = metrics.render_prometheus()
+    return Response(content=payload, media_type=content_type)
 
 
 @router.get("/v1/finops/summary")
@@ -77,8 +135,11 @@ async def audit_verify(request: Request) -> dict[str, Any]:
 
 @router.post("/v1/chat/completions", response_model=None)
 async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
+    started_at = time.perf_counter()
+    request_id = str(uuid4())
     tenant_id = request.headers.get("X-Tenant-Id", "default").strip() or "default"
     rate_limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    metrics: GatewayMetrics | None = getattr(request.app.state, "metrics", None)
     rate_headers: dict[str, str] = {}
 
     if rate_limiter is not None:
@@ -89,6 +150,25 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
         }
         if not decision.allowed:
             rate_headers["Retry-After"] = str(decision.retry_after_seconds)
+            duration = time.perf_counter() - started_at
+            if metrics is not None:
+                metrics.record_rate_limited(tenant_id)
+                metrics.record_request(
+                    tenant_id=tenant_id,
+                    model="unknown",
+                    status_code=429,
+                    duration_seconds=duration,
+                    stream=False,
+                )
+            _log_gateway_event(
+                request_id=request_id,
+                tenant_id=tenant_id,
+                model="unknown",
+                status_code=429,
+                duration_seconds=duration,
+                pii_redacted=0,
+                stream=False,
+            )
             return JSONResponse(
                 status_code=429,
                 content={"detail": "Rate limit exceeded"},
@@ -99,12 +179,32 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     if not isinstance(raw_payload, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object")
 
+    model = str(raw_payload.get("model", "unknown"))
     circuit_breaker: CircuitBreaker | None = getattr(
         request.app.state,
         "circuit_breaker",
         None,
     )
     if circuit_breaker is not None and not circuit_breaker.allow_request():
+        duration = time.perf_counter() - started_at
+        if metrics is not None:
+            metrics.record_circuit_rejection()
+            metrics.record_request(
+                tenant_id=tenant_id,
+                model=model,
+                status_code=503,
+                duration_seconds=duration,
+                stream=False,
+            )
+        _log_gateway_event(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            model=model,
+            status_code=503,
+            duration_seconds=duration,
+            pii_redacted=0,
+            stream=False,
+        )
         return JSONResponse(
             status_code=503,
             content={"detail": "Upstream LLM service temporarily unavailable"},
@@ -118,11 +218,12 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     payload: dict[str, Any] = raw_payload
     proxy: LLMProxyService = request.app.state.proxy_service
     audit_ledger: AuditLedger | None = getattr(request.app.state, "audit_ledger", None)
-    request_id = str(uuid4())
-    model = str(payload.get("model", "unknown"))
 
     sanitized_payload, redacted_counts = await proxy.redact_payload(request_id, payload)
     pii_redacted_count = sum(redacted_counts.values())
+    if metrics is not None:
+        metrics.record_pii_redacted(redacted_counts)
+
     headers = {
         **rate_headers,
         "X-AegisGate-Request-Id": request_id,
@@ -136,6 +237,8 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
                 stream,
                 circuit_breaker=circuit_breaker,
                 audit_ledger=audit_ledger,
+                metrics=metrics,
+                started_at=started_at,
                 request_id=request_id,
                 tenant_id=tenant_id,
                 model=model,
@@ -148,8 +251,17 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     try:
         status_code, data = await proxy.forward_json(sanitized_payload, request_id=request_id)
     except (httpx.HTTPError, ValueError):
+        duration = time.perf_counter() - started_at
         if circuit_breaker is not None:
             circuit_breaker.record_failure()
+        if metrics is not None:
+            metrics.record_request(
+                tenant_id=tenant_id,
+                model=model,
+                status_code=502,
+                duration_seconds=duration,
+                stream=False,
+            )
         if audit_ledger is not None:
             await audit_ledger.record(
                 request_id=request_id,
@@ -160,6 +272,15 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
                 completion_tokens=0,
                 pii_redacted_count=pii_redacted_count,
             )
+        _log_gateway_event(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            model=model,
+            status_code=502,
+            duration_seconds=duration,
+            pii_redacted=pii_redacted_count,
+            stream=False,
+        )
         return JSONResponse(
             status_code=502,
             content={"detail": "Upstream LLM request failed"},
@@ -172,6 +293,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
         else:
             circuit_breaker.record_success()
 
+    cost_usd_str: str | None = None
     if audit_ledger is not None:
         usage = data.get("usage")
         usage_dict = usage if isinstance(usage, dict) else {}
@@ -184,6 +306,27 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             completion_tokens=_safe_int(usage_dict.get("completion_tokens")),
             pii_redacted_count=pii_redacted_count,
         )
-        headers["X-AegisGate-Cost-USD"] = f"{entry.cost_usd:.8f}"
+        cost_usd_str = f"{entry.cost_usd:.8f}"
+        headers["X-AegisGate-Cost-USD"] = cost_usd_str
+
+    duration = time.perf_counter() - started_at
+    if metrics is not None:
+        metrics.record_request(
+            tenant_id=tenant_id,
+            model=model,
+            status_code=status_code,
+            duration_seconds=duration,
+            stream=False,
+        )
+    _log_gateway_event(
+        request_id=request_id,
+        tenant_id=tenant_id,
+        model=model,
+        status_code=status_code,
+        duration_seconds=duration,
+        pii_redacted=pii_redacted_count,
+        stream=False,
+        cost_usd=cost_usd_str,
+    )
 
     return JSONResponse(status_code=status_code, content=data, headers=headers)

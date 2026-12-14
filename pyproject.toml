@@ -11,6 +11,7 @@ dependencies = [
     "cryptography>=51.0.1",
     "fastapi>=0.165.1",
     "httpx>=0.29.0",
+    "prometheus-client>=0.26.0",
     "psycopg[binary,pool]>=3.3.10",
     "pydantic-settings>=2.16.4",
     "redis>=8.2.0",
